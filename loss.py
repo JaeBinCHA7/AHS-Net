@@ -2,30 +2,62 @@ import torch
 import torch.nn as nn
 from typing import Tuple
 import torch.nn.functional as F
+import warnings
+
+
+class BranchClassificationLoss(nn.Module):
+    def __init__(self, opt, branch_weights=(1.0, 1.0, 1.0)):
+        super().__init__()
+        self.kind = opt.loss
+        self.branch_weights = branch_weights
+        self.gamma_pos = getattr(opt, "asl_gamma_pos", 1.0)
+        self.gamma_neg = getattr(opt, "asl_gamma_neg", 4.0)
+        self.clip = getattr(opt, "asl_clip", 0.05)
+
+    def forward(self, branch_logits, norm_features, norm_proxies, target, **kwargs):
+        y = target.float()
+        terms = []
+        for logits in branch_logits:
+            if self.kind != "asl":
+                terms.append(F.binary_cross_entropy_with_logits(logits.float(), y))
+                continue
+            positive = logits.float().sigmoid()
+            negative = (1 - positive + self.clip).clamp(max=1)
+            log_likelihood = y * positive.clamp_min(1e-8).log()
+            log_likelihood += (1 - y) * negative.clamp_min(1e-8).log()
+            with torch.no_grad():
+                probability = positive * y + negative * (1 - y)
+                gamma = self.gamma_pos * y + self.gamma_neg * (1 - y)
+                weight = (1 - probability).pow(gamma)
+            terms.append(-(weight * log_likelihood).mean())
+        weights = self.branch_weights if len(self.branch_weights) == len(terms) else (1.0,) * len(terms)
+        loss = sum(w * term for w, term in zip(weights, terms)) / sum(weights)
+        return loss, {"loss_total": loss.detach()}
 
 
 class CosineProxyAnchorLoss(nn.Module):
-    """
-    Branch-wise Proxy-Anchor Loss (Cosine) for an arbitrary number of branches.
-
-    Assumes proxy and features are already L2-normalized. The branch count
-    is read from len(norm_features) at forward time. branch_weights is only
-    used when its length matches that count; otherwise every branch gets
-    weight 1.0 (which is also the __init__ default, so mismatched lengths
-    behave the same as omitting branch_weights entirely).
-    """
-
     def __init__(
         self,
         opt,
         branch_weights: Tuple[float, ...] = (1.0, 1.0, 1.0, 1.0),
         alpha: float = 16.0,
-        delta: float = 0.1,
+        delta_p: float = 0.1,
+        delta_n: float = -0.1,
     ):
         super().__init__()
         self.branch_weights = branch_weights
         self.alpha = getattr(opt, "proxy_a", alpha)
-        self.delta = getattr(opt, "proxy_delta", delta)
+        self.delta_p = getattr(opt, "proxy_delta_p", delta_p)
+        self.delta_n = getattr(opt, "proxy_delta_n", delta_n)
+
+        legacy_delta = getattr(opt, "proxy_delta", None)
+        if legacy_delta is not None:
+            warnings.warn(
+                "proxy_delta selects the legacy symmetric loss and overrides both "
+                "margins; use proxy_delta_p and proxy_delta_n for new experiments.",
+                UserWarning,
+            )
+            self.delta_p = self.delta_n = legacy_delta
 
     def forward(
         self,
@@ -53,34 +85,30 @@ class CosineProxyAnchorLoss(nn.Module):
             P_norm = norm_proxies[i]
             F_norm = norm_features[i]
 
-            # Cosine similarity (both sides already L2-normalized)
             sim = torch.matmul(F_norm, P_norm.T)
 
-            # (A) Positive pull
-            z_pos = -self.alpha * (sim - self.delta)
+            z_pos = -self.alpha * (sim - self.delta_p)
             z_pos = z_pos.masked_fill(pos_mask == 0, float("-inf"))
 
-            lse_pos = torch.logsumexp(z_pos, dim=0)
-            lse_pos = lse_pos.masked_fill(lse_pos == float("-inf"), 0.0)
-            pos_term = F.softplus(lse_pos)
-
-            valid_class_mask = (pos_mask.sum(dim=0) > 0).float()
-            valid_class_count = valid_class_mask.sum()
-
-            if valid_class_count > 0:
-                loss_pos = (pos_term * valid_class_mask).sum() / valid_class_count
+            # Positive PA terms average over present classes; negatives use all classes.
+            valid_class_mask = pos_mask.sum(dim=0) > 0
+            if valid_class_mask.any():
+                loss_pos = F.softplus(
+                    torch.logsumexp(z_pos[:, valid_class_mask], dim=0)
+                ).mean()
             else:
-                loss_pos = torch.tensor(0.0, device=sim.device)
+                loss_pos = sim.sum() * 0.0
 
-            # (B) Negative push
-            z_neg = self.alpha * (sim + self.delta)
+            z_neg = self.alpha * (sim + self.delta_n)
             z_neg = z_neg.masked_fill(neg_mask == 0, float("-inf"))
 
-            lse_neg = torch.logsumexp(z_neg, dim=0)
-            lse_neg = lse_neg.masked_fill(lse_neg == float("-inf"), 0.0)
-            neg_term = F.softplus(lse_neg)
-
-            loss_neg = neg_term.mean()
+            valid_neg_mask = neg_mask.sum(dim=0) > 0
+            if valid_neg_mask.any():
+                loss_neg = F.softplus(
+                    torch.logsumexp(z_neg[:, valid_neg_mask], dim=0)
+                ).sum() / sim.shape[1]
+            else:
+                loss_neg = sim.sum() * 0.0
 
             loss_pa = loss_pos + loss_neg
             pa_losses.append(loss_pa)
@@ -92,5 +120,6 @@ class CosineProxyAnchorLoss(nn.Module):
         return loss_pa_total, {
             "loss_total": loss_pa_total.detach(),
             "alpha": self.alpha,
-            "delta": self.delta,
+            "delta_p": self.delta_p,
+            "delta_n": self.delta_n,
         }

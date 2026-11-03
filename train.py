@@ -23,14 +23,15 @@ import options
 import utils
 from dataloader import ECGDataModule
 from models.ASHNet import ASHNet
-from loss import CosineProxyAnchorLoss
+from loss import CosineProxyAnchorLoss, BranchClassificationLoss
 from test import LitECGTestWrapper
 
-# Initialize colorama for colored console output
+
 init(autoreset=True)
-# Needed to safely load checkpoints containing argparse.Namespace under PyTorch 2.6+
+
+# Allow trusted checkpoints to restore their saved option namespace.
 torch.serialization.add_safe_globals([argparse.Namespace])
-# Optimize for Tensor Cores
+
 torch.set_float32_matmul_precision("medium")
 
 class LitECGClassifier(pl.LightningModule):
@@ -41,11 +42,10 @@ class LitECGClassifier(pl.LightningModule):
 
         self.model = ASHNet(opt)
 
-        # Loss Function
         branch_weights = tuple(getattr(opt, "branch_weights", [1.0, 1.0, 1.0]))
-        self.loss_fn = CosineProxyAnchorLoss(opt, branch_weights=branch_weights)
+        loss_class = CosineProxyAnchorLoss if opt.loss == "cosine_proxy_anchor" else BranchClassificationLoss
+        self.loss_fn = loss_class(opt, branch_weights=branch_weights)
 
-        # Metrics
         self.train_auroc = MultilabelAUROC(num_labels=self.opt.classes)
         self.train_auprc = MultilabelAveragePrecision(num_labels=self.opt.classes)
         self.val_auroc = MultilabelAUROC(num_labels=self.opt.classes)
@@ -55,7 +55,6 @@ class LitECGClassifier(pl.LightningModule):
         return self.model(x)
 
     def _process_batch(self, batch):
-        """Run the model and normalize its output into (outputs, branch_logits, raw_features, norm_proxies)."""
         inputs, beat, targets = batch
         inputs = inputs.float().permute(0, 2, 1)
         beat = beat.float().permute(0, 2, 1)
@@ -75,7 +74,6 @@ class LitECGClassifier(pl.LightningModule):
         else:
             outputs = model_output
 
-        # Squeeze logic to ensure (Batch, Classes)
         if outputs.dim() > 2:
             outputs = torch.squeeze(outputs)
 
@@ -109,7 +107,6 @@ class LitECGClassifier(pl.LightningModule):
             "train_loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True
         )
 
-        # Metrics update
         preds = torch.sigmoid(outputs)
         self.train_auroc.update(preds, targets_int)
         self.train_auprc.update(preds, targets_int)
@@ -139,7 +136,6 @@ class LitECGClassifier(pl.LightningModule):
             "val_loss", loss, on_step=False, on_epoch=True, prog_bar=True, logger=True
         )
 
-        # Metrics update
         preds = torch.sigmoid(outputs)
         self.val_auroc.update(preds, targets_int)
         self.val_auprc.update(preds, targets_int)
@@ -193,9 +189,6 @@ LABEL_TYPE_TASK_NAMES = {
 
 
 def build_log_dir(opt, seed, fold=None) -> str:
-    """
-    Build a descriptive log directory path including run-time hyper-params and seed.
-    """
     dir_name = os.path.dirname(os.path.abspath(__file__))
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if fold is not None:
@@ -212,7 +205,6 @@ def build_log_dir(opt, seed, fold=None) -> str:
 
 
 def save_options(opt, model_dir: str) -> None:
-    """Dump parsed options to options.txt for reproducibility."""
     os.makedirs(model_dir, exist_ok=True)
     file_path = os.path.join(model_dir, "options.txt")
     with open(file_path, "w") as f:
@@ -221,7 +213,6 @@ def save_options(opt, model_dir: str) -> None:
 
 
 def set_seeds(seed: int) -> None:
-    """Set random seeds and cuDNN flags."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -236,7 +227,7 @@ def set_seeds(seed: int) -> None:
 class CustomProgressBar(TQDMProgressBar):
     def get_metrics(self, trainer, pl_module):
         items = super().get_metrics(trainer, pl_module)
-        # Format progress bar metrics to 4 decimal places
+
         for k, v in trainer.progress_bar_metrics.items():
             if isinstance(v, torch.Tensor):
                 v = v.item()
@@ -248,7 +239,6 @@ class CustomProgressBar(TQDMProgressBar):
 
 
 def run_single_experiment(opt, seed: int, test_fold=None, valid_fold=None):
-    """Run the training and testing pipeline for a single seed (and optionally a specific fold)."""
     opt_copy = copy.deepcopy(opt)
 
     if test_fold is not None and valid_fold is not None:
@@ -257,14 +247,12 @@ def run_single_experiment(opt, seed: int, test_fold=None, valid_fold=None):
 
     set_seeds(seed)
 
-    # Log / model directories
     log_dir = build_log_dir(opt_copy, seed, test_fold)
     utils.mkdir(log_dir)
     model_dir = os.path.join(log_dir, "models")
     utils.mkdir(model_dir)
     save_options(opt_copy, model_dir)
 
-    # Data & Model
     data_module = ECGDataModule(opt_copy)
     model = LitECGClassifier(opt_copy)
 
@@ -282,7 +270,6 @@ def run_single_experiment(opt, seed: int, test_fold=None, valid_fold=None):
             % (total_flops, total_flops / 1e9)
         )
 
-    # Loggers & Callbacks
     tensorboard_logger = TensorBoardLogger(
         save_dir=log_dir, name="lightning_logs", version=0
     )
@@ -313,7 +300,6 @@ def run_single_experiment(opt, seed: int, test_fold=None, valid_fold=None):
     trainer.fit(model, datamodule=data_module, ckpt_path=ckpt_path)
     print(Fore.RED + f"Training finished for seed {seed}.")
 
-    # Testing
     best_ckpt_path = checkpoint_callback.best_model_path
     summary_metrics = {}
     per_class_metrics = []
@@ -344,7 +330,6 @@ def run_single_experiment(opt, seed: int, test_fold=None, valid_fold=None):
         trainer.test(model=test_wrapper, datamodule=data_module)
         print(Fore.RED + "Testing finished.")
 
-        # Read the summary csv generated by LitECGTestWrapper
         save_tag = "eval_best_model"
         csv_summary_file = os.path.join(log_dir, f"{save_tag}_test_summary.csv")
         if os.path.exists(csv_summary_file):
@@ -386,14 +371,14 @@ def main():
     all_run_details = []
 
     if getattr(opt, "label_type", "") == "label_cpsc":
-        # CPSC always runs standard 10-fold CV, regardless of --num_runs
         print(Fore.GREEN + "CPSC dataset selected. Running 10-fold Cross Validation.")
         folds = list(range(1, 11))
         expected_trials = len(folds)
-        seed = 1234  # Seed is fixed for CV
+        seed = 1234
 
         for test_fold in folds:
-            valid_fold = test_fold
+            # Reserve a separate cyclic validation fold for checkpoint selection.
+            valid_fold = test_fold % 10 + 1
             print(
                 Fore.YELLOW
                 + f"\n========================================================"
@@ -457,15 +442,10 @@ def main():
         print(Fore.RED + "No metrics collected from any runs. Exiting.")
         return
 
-    # num_runs == 1 (non-CPSC single run): results already live in the run's
-    # own log_dir from run_single_experiment, so skip the averaging step.
     if expected_trials == 1:
         print(Fore.CYAN + "Single run finished. Results saved under the run's own log directory.")
         return
 
-    # ---------------------------------------------------------
-    # 1. Compute mean/std of summary metrics
-    # ---------------------------------------------------------
     final_summary_results = {}
     final_summary_raw = {}
     metric_keys = all_summary_metrics[0].keys()
@@ -477,9 +457,6 @@ def main():
             final_summary_results[key] = f"{mean:.4f} +- {std:.4f}"
             final_summary_raw[key] = (mean, std)
 
-    # ---------------------------------------------------------
-    # 2. Compute mean/std of per-class metrics
-    # ---------------------------------------------------------
     final_per_class_results = []
     if all_per_class_metrics and len(all_per_class_metrics[0]) > 0:
         num_classes = len(all_per_class_metrics[0])
@@ -488,7 +465,6 @@ def main():
         for c in range(num_classes):
             c_res = {"Class": str(c)}
             for key in metric_keys_pc:
-                # Extract class c's value from each run
                 values = []
                 for run_pc in all_per_class_metrics:
                     if len(run_pc) > c and key in run_pc[c]:
@@ -499,9 +475,6 @@ def main():
                     c_res[key] = f"{mean:.4f} +- {std:.4f}"
             final_per_class_results.append(c_res)
 
-    # ---------------------------------------------------------
-    # Print results
-    # ---------------------------------------------------------
     num_runs_done = len(all_summary_metrics)
     print(Fore.YELLOW + "#" * 68)
     print(
@@ -513,9 +486,6 @@ def main():
         print(Fore.GREEN + f"{key:25s} : {val}")
     print(Fore.YELLOW + "#" * 68)
 
-    # ---------------------------------------------------------
-    # Save final results to CSV & back up all source code
-    # ---------------------------------------------------------
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     final_log_dir = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -524,12 +494,6 @@ def main():
     )
     os.makedirs(final_log_dir, exist_ok=True)
 
-    # ---------------------------------------------------------
-    # Append this run's summary to a single running CSV, so progress is
-    # visible even before repeated run_experiments.sh calls finish. Partial
-    # runs (some seeds/folds failed) are skipped since their average would
-    # be misleading - only a full expected_trials completion gets a row.
-    # ---------------------------------------------------------
     if len(all_summary_metrics) < expected_trials:
         print(
             Fore.YELLOW
@@ -556,15 +520,6 @@ def main():
         write_header = not os.path.exists(global_csv_file)
         with open(global_csv_file, "a", newline="", encoding="utf-8") as f:
             if write_header:
-                # Excel picks its column delimiter from the OS locale's "list
-                # separator" when a .csv is double-clicked open, not from the
-                # file itself - on locales where that isn't a comma, every
-                # row renders as one unsplit cell even though the file is
-                # valid comma-separated data. This "sep=," directive line is
-                # an Excel-specific convention: Excel recognizes and skips
-                # it rather than treating it as a data row, and then parses
-                # the rest of the file with that delimiter regardless of
-                # locale. Only ever written once, at the top of a fresh file.
                 f.write("sep=,\r\n")
             writer = csv.writer(f)
             if write_header:
@@ -585,16 +540,13 @@ def main():
             ])
         print(Fore.GREEN + f"Appended experiment summary row to {global_csv_file}")
 
-    # Back up all .py source used in this experiment
     code_backup_dir = os.path.join(final_log_dir, "source_code")
     os.makedirs(code_backup_dir, exist_ok=True)
     code_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # Freeze the glob scan to a list so files added at runtime can't cause an infinite loop
     all_py_files = list(glob.glob(os.path.join(code_dir, "**", "*.py"), recursive=True))
 
     for f in all_py_files:
-        # Skip the log dir being created and external venv folders
         if f"{os.path.sep}log{os.path.sep}" in f or f"{os.path.sep}env" in f or ".venv" in f:
             continue
 
@@ -605,7 +557,6 @@ def main():
 
     print(Fore.GREEN + f"All model scripts (.py) have been backed up to {code_backup_dir}")
 
-    # Summary CSV
     final_csv_file = os.path.join(final_log_dir, "multi_run_summary.csv")
     with open(final_csv_file, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
@@ -613,7 +564,6 @@ def main():
         for key, val in final_summary_results.items():
             writer.writerow([key, val])
 
-    # Per-Class CSV
     if final_per_class_results:
         final_pc_file = os.path.join(final_log_dir, "multi_run_per_class_metrics.csv")
         with open(final_pc_file, "w", newline="", encoding="utf-8") as f:
@@ -624,7 +574,6 @@ def main():
                 row = [c_res.get(k, "") for k in header]
                 writer.writerow(row)
 
-    # All Experiments CSV
     if all_run_details:
         all_exp_file = os.path.join(final_log_dir, "multi_run_all_experiments.csv")
         with open(all_exp_file, "w", newline="", encoding="utf-8") as f:

@@ -14,11 +14,8 @@ try:
 except ImportError:
     import pickle
 
-# -----------------------------------------------------------------------------
-# Logging
-# -----------------------------------------------------------------------------
+
 def create_logger(name: str) -> logging.Logger:
-    """Create a colored console logger."""
     logger = logging.getLogger(name)
     if logger.handlers:
         return logger
@@ -39,11 +36,8 @@ def create_logger(name: str) -> logging.Logger:
 
 logger = create_logger(__name__)
 
-# -----------------------------------------------------------------------------
-# Dataset artifacts loader
-# -----------------------------------------------------------------------------
+
 def load_dataset(target_root: str, filename_postfix: str = "", df_mapped: bool = True):
-    """Load dataset artifacts (df, lbl_itos, mean, std)."""
     target_root_path = Path(target_root)
 
     if df_mapped:
@@ -66,25 +60,22 @@ def load_dataset(target_root: str, filename_postfix: str = "", df_mapped: bool =
 
 
 def multihot_encode(x: List[int], num_classes: int) -> np.ndarray:
-    """Multi-hot encode a list/array of class indices of length C."""
     res = np.zeros(num_classes, dtype=np.float32)
     if len(x) > 0:
         res[x] = 1
     return res
 
-# -----------------------------------------------------------------------------
-# Noise Injection Module for Robustness Testing
-# -----------------------------------------------------------------------------
+
 class ECGNoiseInjector:
     def __init__(self, fs=100):
         self.fs = fs
 
     def generate_bw(self, seq_len, num_leads):
         t = np.arange(seq_len) / self.fs
-        # Independent phase per lead
+
         phi1 = np.random.uniform(0, 2*np.pi, size=(num_leads, 1))
         phi2 = np.random.uniform(0, 2*np.pi, size=(num_leads, 1))
-        
+
         n_bw = 0.7 * np.sin(2 * np.pi * 0.15 * t + phi1) + 0.3 * np.sin(2 * np.pi * 0.35 * t + phi2)
         return n_bw.T.astype(np.float32)
 
@@ -116,7 +107,7 @@ class ECGNoiseInjector:
             n_bw = self.generate_bw(seq_len, num_leads)
             n_emg = self.generate_emg(seq_len, num_leads)
             n_pli = self.generate_pli(seq_len, num_leads, 50.0)
-            
+
             n_bw = n_bw / (np.std(n_bw) + 1e-8)
             n_emg = n_emg / (np.std(n_emg) + 1e-8)
             n_pli = n_pli / (np.std(n_pli) + 1e-8)
@@ -126,39 +117,29 @@ class ECGNoiseInjector:
 
         power_s = np.mean(signal ** 2)
         power_n = np.mean(N ** 2)
-        
+
         if power_n == 0:
             return signal
-            
+
         k = np.sqrt(power_s / (power_n * (10 ** (target_snr / 10.0))))
         noisy_signal = signal + k * N
         return noisy_signal.astype(np.float32)
 
-# -----------------------------------------------------------------------------
-# Timeseries dataset
-# -----------------------------------------------------------------------------
-class TimeseriesDatasetCrops(Dataset):
-    """
-    Returns:
-      1. full_data: 5000 samples, 12 channels
-      2. beat_data: 200 samples, 12 channels (Average of all R-peak centered crops)
-      3. label: Multi-hot encoded label
-    """
 
+class TimeseriesDatasetCrops(Dataset):
     def __init__(self,
                  df,
                  full_seq_length: int = 5000,
-                 output_size: int = 200,  # 1-beat length
+                 output_size: int = 200,
                  memmap_filename: Optional[str] = None,
                  rpeaks_memmap_filename: Optional[str] = None,
-                 rpeak_channel_idx: int = 1,  # Default Lead II index
+                 rpeak_channel_idx: int = 1,
                  npy_data=None,
                  data_folder: Optional[str] = None,
                  num_classes: int = 2,
                  col_lbl: Optional[str] = "label",
                  opt=None,
                  is_test: bool = False):
-        
         assert not ((memmap_filename is not None) and (npy_data is not None))
         assert (memmap_filename is None and npy_data is None) or df.data.dtype == np.int64
 
@@ -168,8 +149,7 @@ class TimeseriesDatasetCrops(Dataset):
         self.col_lbl = col_lbl
         self.c = num_classes
         self.rpeak_channel_idx = rpeak_channel_idx
-        
-        # Noise Setup
+
         self.opt = opt
         self.is_test = is_test
         self.test_noise = getattr(opt, 'test_noise', False) if opt is not None else False
@@ -194,12 +174,11 @@ class TimeseriesDatasetCrops(Dataset):
 
         if memmap_filename is not None:
             self.mode = "memmap"
-            
-            # --- 1. Signal Memmap Meta Load ---
+
             memmap_filename = Path(memmap_filename)
             self.memmap_meta_filename = memmap_filename.parent / (memmap_filename.stem + "_meta.npz")
             memmap_meta = np.load(self.memmap_meta_filename, allow_pickle=True)
-            
+
             self.memmap_start = memmap_meta["start"]
             self.memmap_shape = memmap_meta["shape"]
             self.memmap_length = memmap_meta["length"]
@@ -207,12 +186,11 @@ class TimeseriesDatasetCrops(Dataset):
             self.memmap_dtype = np.dtype(str(memmap_meta["dtype"]))
             self.memmap_filenames = np.array(memmap_meta["filenames"]).astype(str)
 
-            # --- 2. R-peaks Memmap Meta Load ---
             if rpeaks_memmap_filename is not None:
                 rpeaks_memmap_filename = Path(rpeaks_memmap_filename)
                 self.rp_memmap_meta_filename = rpeaks_memmap_filename.parent / (rpeaks_memmap_filename.stem + "_meta.npz")
                 rp_meta = np.load(self.rp_memmap_meta_filename, allow_pickle=True)
-                
+
                 self.rp_start = rp_meta["start"]
                 self.rp_shape = rp_meta["shape"]
                 self.rp_length = rp_meta["length"]
@@ -231,7 +209,6 @@ class TimeseriesDatasetCrops(Dataset):
             else:
                 self.npy_data = np.load(npy_data, allow_pickle=True)
 
-        # 1 record = 1 item (full signal + averaged beat)
         self.df_idx_mapping = np.arange(len(df))
 
     def __len__(self) -> int:
@@ -240,7 +217,6 @@ class TimeseriesDatasetCrops(Dataset):
     def __getitem__(self, idx: int):
         df_idx = self.df_idx_mapping[idx]
 
-        # 1. Load raw signal (full_data)
         if self.mode == "files":
             data_filename = str(self.timeseries_df_data[df_idx])
             if self.data_folder is not None:
@@ -254,8 +230,7 @@ class TimeseriesDatasetCrops(Dataset):
             file_idx = self.memmap_file_idx[memmap_idx]
             idx_offset = self.memmap_start[memmap_idx]
             data_length = min(self.memmap_length[memmap_idx], self.full_seq_length)
-            
-            # Signal
+
             mem_filename = str(self.memmap_filenames[file_idx])
             if file_idx not in self._memmap_cache:
                 self._memmap_cache[file_idx] = np.memmap(
@@ -266,7 +241,6 @@ class TimeseriesDatasetCrops(Dataset):
             mem_file = self._memmap_cache[file_idx]
             full_data = np.array(mem_file[idx_offset : idx_offset + data_length], copy=True, dtype=np.float32)
 
-            # R-peaks
             if self.has_rpeaks:
                 rp_file_idx = self.rp_file_idx[memmap_idx]
                 rp_filename = str(self.rp_filenames[rp_file_idx])
@@ -288,15 +262,12 @@ class TimeseriesDatasetCrops(Dataset):
             rpeaks_full = np.zeros_like(full_data)
             data_length = len(full_data)
 
-        # 1.5 Noise injection (robustness test)
         if self.test_noise and self.is_test:
             full_data = self.noise_injector.inject_noise(
                 full_data, noise_type=self.noise_type, target_snr=self.target_snr
             )
 
-        # 2. Average a beat crop across all R-peaks (beat_data)
         if self.has_rpeaks:
-            # Locate peaks on the configured lead (Lead II)
             lead_peaks = np.where(rpeaks_full[:, self.rpeak_channel_idx] == True)[0]
 
             if len(lead_peaks) > 0:
@@ -307,7 +278,6 @@ class TimeseriesDatasetCrops(Dataset):
                     start_crop = peak_idx - half_size
                     end_crop = start_crop + self.output_size
 
-                    # Clamp to bounds by shifting the window to keep a fixed length
                     if start_crop < 0:
                         start_crop = 0
                         end_crop = self.output_size
@@ -318,37 +288,25 @@ class TimeseriesDatasetCrops(Dataset):
                     beat_crop = full_data[start_crop:end_crop, :]
                     all_beats.append(beat_crop)
 
-                # Stack to [Num_Peaks, Time, Channels] and average -> [output_size, 12]
                 beat_data = np.mean(np.stack(all_beats, axis=0), axis=0)
 
             else:
-                # Fallback: center crop when no R-peaks were detected
                 start_crop = max(0, (data_length - self.output_size) // 2)
                 end_crop = start_crop + self.output_size
                 beat_data = full_data[start_crop:end_crop, :]
 
         else:
-            # No R-peak info available - center crop
             start_crop = max(0, (data_length - self.output_size) // 2)
             end_crop = start_crop + self.output_size
             beat_data = full_data[start_crop:end_crop, :]
 
-        # 3. Multi-hot encode label
         raw_label = self.timeseries_df_label[df_idx]
         label = multihot_encode(raw_label, self.c) if self.col_lbl else np.zeros(self.c, dtype=np.float32)
 
-        # Output: [5000, 12], [output_size, 12], [Classes]
         return full_data, beat_data, label
 
 
-# -----------------------------------------------------------------------------
-# Unified Lightning DataModule
-# -----------------------------------------------------------------------------
 class ECGDataModule(pl.LightningDataModule):
-    """
-    Integrated DataModule for downstream classification tasks.
-    """
-
     def __init__(self, opt, num_workers: int = 8, seed: int = 42):
         super().__init__()
         self.data_path = opt.data_path
@@ -363,15 +321,21 @@ class ECGDataModule(pl.LightningDataModule):
         self.valid_fold = getattr(opt, 'valid_fold', 9)
         self.test_fold = getattr(opt, 'test_fold', 10)
         self.total_folds = 10
+        if not (1 <= self.valid_fold <= 10 and 1 <= self.test_fold <= 10):
+            raise ValueError("Validation and test folds must be between 1 and 10.")
+        if self.valid_fold == self.test_fold:
+            raise ValueError("Validation and test folds must be distinct.")
+        if opt.label_type != 'label_cpsc' and (self.valid_fold, self.test_fold) != (9, 10):
+            raise ValueError("PTB-XL protocol requires train folds 1-8, validation 9, test 10.")
         self.filter_unlabeled = True
         self.seed = seed
-        self.opt = opt 
+        self.opt = opt
 
     def setup(self, stage: Optional[str] = None):
         logger.info(f"Setting up dataset from {self.data_path}")
 
         df_mapped, lbl_itos, mean, std = load_dataset(self.data_path)
-        
+
         self.lbl_itos = np.array(lbl_itos[self.label_type])
         self.num_classes = len(self.lbl_itos)
         self.global_mean = mean
@@ -383,6 +347,7 @@ class ECGDataModule(pl.LightningDataModule):
         if self.filter_unlabeled:
             df_mapped = df_mapped[df_mapped.label.apply(lambda x: len(x) > 0)]
 
+        # Validation and test folds are excluded from training.
         all_folds = list(range(1, self.total_folds + 1))
         if self.valid_fold in all_folds: all_folds.remove(self.valid_fold)
         if self.test_fold in all_folds: all_folds.remove(self.test_fold)

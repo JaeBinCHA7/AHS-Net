@@ -1,9 +1,3 @@
-"""
-Test-time evaluation for ECG classification (PyTorch Lightning Style).
-- LitECGTestWrapper computes and reports metrics with scikit-learn only.
-- Imported by train.py for automatic post-training evaluation.
-"""
-
 import os
 import csv
 import numpy as np
@@ -21,27 +15,16 @@ from sklearn.metrics import (
     precision_recall_curve,
 )
 
-# ----------------------------
-# UI
-# ----------------------------
+
 init(autoreset=True)
 DECOR = Fore.YELLOW + "#" * 68
 
 
-# ----------------------------
-# Helpers (metrics)
-# ----------------------------
 def best_thresholds_by_f1(y_true: np.ndarray, y_prob: np.ndarray) -> np.ndarray:
-    """
-    Per-class threshold that maximizes F1 using PR curve points.
-    - Safe F1 calculation (masking to avoid 0/0)
-    - Falls back to 0.5 when a class lacks positives/negatives or thresholds are empty
-    """
     C = y_true.shape[1]
-    thr = np.full(C, 0.5, dtype=np.float32)  # default 0.5
+    thr = np.full(C, 0.5, dtype=np.float32)
 
     for c in range(C):
-        # need both positive and negative samples
         if len(np.unique(y_true[:, c])) < 2:
             continue
 
@@ -52,7 +35,7 @@ def best_thresholds_by_f1(y_true: np.ndarray, y_prob: np.ndarray) -> np.ndarray:
         if thresholds.size == 0:
             continue
 
-        # align lengths: last point has no threshold
+        # The final precision-recall point has no corresponding threshold.
         p = precision[:-1]
         r = recall[:-1]
 
@@ -70,14 +53,10 @@ def best_thresholds_by_f1(y_true: np.ndarray, y_prob: np.ndarray) -> np.ndarray:
 
 
 def binarize_with_thresholds(y_prob: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
-    """Apply per-class thresholds to probability matrix."""
     return (y_prob >= thresholds.reshape(1, -1)).astype(np.int32)
 
 
 def per_class_specificity(y_true_bin: np.ndarray, y_pred_bin: np.ndarray) -> np.ndarray:
-    """
-    Specificity = TN / (TN + FP) per class.
-    """
     C = y_true_bin.shape[1]
     spec = np.zeros(C, dtype=np.float64)
     for c in range(C):
@@ -91,9 +70,6 @@ def per_class_specificity(y_true_bin: np.ndarray, y_pred_bin: np.ndarray) -> np.
 
 
 def mean_cohen_kappa(y_true_bin: np.ndarray, y_pred_bin: np.ndarray) -> float:
-    """
-    Average Cohen's kappa across classes.
-    """
     kappas = []
     C = y_true_bin.shape[1]
     for c in range(C):
@@ -107,23 +83,17 @@ def mean_cohen_kappa(y_true_bin: np.ndarray, y_pred_bin: np.ndarray) -> float:
 
 
 def fmt_arr(arr, digits=4):
-    """Helper for formatting numpy arrays as strings."""
     return np.array2string(np.round(arr.astype(np.float64), digits), separator=", ")
 
 
-# ----------------------------
-# Lightning Wrapper for Testing
-# ----------------------------
 class LitECGTestWrapper(pl.LightningModule):
-    """PyTorch Lightning wrapper for test evaluation metrics and report output."""
-
     def __init__(self, base_model, opt, total_params, total_flops=None, output_dir=None):
         super().__init__()
         self.base_model = base_model
         self.opt = opt
         self.total_params = total_params
-        self.total_flops = total_flops  # Omitted from the report when None
-        self.output_dir = output_dir  # Exact log dir passed in from the training script
+        self.total_flops = total_flops
+        self.output_dir = output_dir
 
         self.test_step_outputs = []
 
@@ -151,9 +121,6 @@ class LitECGTestWrapper(pl.LightningModule):
         y_true = np.concatenate([x["targets"] for x in self.test_step_outputs], axis=0)
         self.test_step_outputs.clear()
 
-        # ----------------------------
-        # Metrics (threshold-free)
-        # ----------------------------
         try:
             auroc_macro = roc_auc_score(y_true=y_true, y_score=y_prob, average="macro")
             auroc_per_class = roc_auc_score(y_true=y_true, y_score=y_prob, average=None)
@@ -168,9 +135,7 @@ class LitECGTestWrapper(pl.LightningModule):
             y_true=y_true, y_score=y_prob, average=None
         )
 
-        # ----------------------------
-        # Thresholding
-        # ----------------------------
+        # Test-optimized thresholds are retrospective diagnostics, not held-out calibration.
         thr_best = best_thresholds_by_f1(y_true, y_prob)
         thr_fixed = np.full(y_true.shape[1], 0.5, dtype=np.float32)
 
@@ -199,22 +164,17 @@ class LitECGTestWrapper(pl.LightningModule):
         acc_per_class = (y_true == y_pred_best).mean(axis=0)
         macro_acc = float(acc_per_class.mean())
 
-        # ----------------------------
-        # Report (print + save)
-        # ----------------------------
         target_snr = getattr(self.opt, 'target_snr', None)
         snr_suffix = f"_snr{target_snr}" if (getattr(self.opt, 'test_noise', False) and target_snr is not None) else ""
 
-        # Skip writing files for a standalone noise eval that has no output_dir
         should_save_files = not (getattr(self.opt, 'test_noise', False) and self.output_dir is None)
 
-        # Use the passed-in output_dir if given, else fall back to standalone-run logic
         if self.output_dir is not None:
             log_dir = self.output_dir + snr_suffix
             save_tag = "eval_best_model" + snr_suffix
         else:
             norm_path = os.path.normpath(self.opt.pretrained_model)
-            # Extract the grandparent folder name as the tag
+
             base_tag = os.path.basename(os.path.dirname(os.path.dirname(norm_path)))
             if not base_tag or base_tag == "log":
                 base_tag = "test_results"
@@ -319,7 +279,6 @@ class LitECGTestWrapper(pl.LightningModule):
                 f.write("#" * 68 + "\n")
                 f.write("System has been finished.\n")
 
-        # Save summary metrics to CSV
         summary_metrics = {
             "Total params": self.total_params,
         }
@@ -347,7 +306,6 @@ class LitECGTestWrapper(pl.LightningModule):
                 for key, value in summary_metrics.items():
                     writer.writerow([key, f"{value:.6f}"])
 
-            # Save per-class metrics to CSV
             C = y_true.shape[1]
             per_class_header = [
                 "Class",

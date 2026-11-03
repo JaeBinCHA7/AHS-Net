@@ -1,0 +1,2 @@
+# Install after requirements.txt with --no-build-isolation.
+mamba_ssm @ git+https://github.com/state-spaces/mamba.git@31f3d7baba69d0ccad1635ace1e477367899e408

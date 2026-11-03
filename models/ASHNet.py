@@ -1,3 +1,5 @@
+"""AHS-Net: shared-SEP bidirectional Mamba-3, coarse attention and original fusion."""
+
 import math
 import torch
 import torch.nn as nn
@@ -9,15 +11,6 @@ from timm.models.layers import DropPath, trunc_normal_
 from mamba_ssm import Mamba3
 
 
-# ------------------------------------------------------------
-# VGG-style stage: conv-conv-conv-maxpool, no dilation. Channel growth
-# happens on the stage's first conv, matching VGG's own convention.
-#
-# Dense convs only (no depthwise-separable/residual/SE) - an earlier
-# rewrite using those measurably hurt AUROC/AUPRC, likely because this
-# encoder is too shallow (1-3 blocks/branch) to make up for a
-# depthwise-separable block's weaker per-layer features.
-# ------------------------------------------------------------
 class ConvBlock(nn.Module):
     def __init__(self, in_channel: int, out_channel: int, kernel: int = 3, stride: int = 1):
         super().__init__()
@@ -52,9 +45,6 @@ class ConvDownsampleBlock(nn.Module):
         return self.pooling(x)
 
 
-# ------------------------------------------------------------
-# Lead-wise Attention & Pooling
-# ------------------------------------------------------------
 class LeadAttention(nn.Module):
     def __init__(self, in_channels, hidden_dim=64, num_leads=12):
         super().__init__()
@@ -66,12 +56,6 @@ class LeadAttention(nn.Module):
         self.key = nn.Linear(in_channels, hidden_dim)
         self.value = nn.Linear(in_channels, in_channels)
 
-        # Pre-norm before QKV: softmax attention is scale-sensitive, and the
-        # VGG-style encoder pools straight into this module without a
-        # BatchNorm to normalize the input first. Pure pre-norm (no
-        # post-norm after the residual) matches
-        # PureMambaBlock/AttentionSequenceMixer and keeps output magnitude
-        # meaningful for the downstream proxy-anchor loss.
         self.norm_in = nn.LayerNorm(in_channels)
         self.proj = nn.Linear(in_channels, in_channels)
 
@@ -125,9 +109,6 @@ class AttentionPooling1d(nn.Module):
         return torch.sum(x * attn_weights, dim=-1)
 
 
-# ------------------------------------------------------------
-# Pure Mamba Blocks & Backbone
-# ------------------------------------------------------------
 class PureMambaBlock(nn.Module):
     def __init__(
         self,
@@ -175,10 +156,13 @@ class PureMambaBlock(nn.Module):
         orig_dtype = x_norm.dtype
         x_norm_cast = x_norm.to(self.mamba_f.in_proj.weight.dtype)
 
-        x_mamba, mh_feat = self.mamba_f(x_norm_cast)
+        result = self.mamba_f(x_norm_cast)
+
+        x_mamba, mh_feat = result if isinstance(result, tuple) else (result, None)
 
         if self.if_bidirectional:
-            x_mamba_b, _ = self.mamba_b(x_norm_cast.flip([1]))
+            backward_result = self.mamba_b(x_norm_cast.flip([1]))
+            x_mamba_b = backward_result[0] if isinstance(backward_result, tuple) else backward_result
             x_mamba = x_mamba + x_mamba_b.flip([1])
 
         return residual + self.drop_path(x_mamba.to(orig_dtype)), mh_feat
@@ -217,13 +201,15 @@ class PureMambaBackbone(nn.Module):
         if self.if_time_embed:
             self.time_pos_embed = nn.Parameter(torch.zeros(1, 1, time_steps, d_model))
             trunc_normal_(self.time_pos_embed, std=0.02)
-        if self.if_lead_embed:
-            self.lead_pos_embed = nn.Parameter(torch.zeros(1, num_leads, 1, d_model))
-            trunc_normal_(self.lead_pos_embed, std=0.02)
+        self.lead_pos_embed = nn.Parameter(torch.zeros(1, num_leads, 1, d_model))
+        trunc_normal_(self.lead_pos_embed, std=0.02)
+        if not self.if_lead_embed:
+            self.lead_pos_embed = None
 
-        # Learnable separator token marking boundaries between leads
         self.sep_token = nn.Parameter(torch.zeros(1, 1, 1, d_model))
         trunc_normal_(self.sep_token, std=0.02)
+        if not self.if_pad_chunk:
+            self.sep_token = None
 
         self.pos_drop = nn.Dropout(p=drop_rate)
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]
@@ -259,8 +245,7 @@ class PureMambaBackbone(nn.Module):
             x = x[:, idx, :, :]
 
         if self.if_pad_chunk:
-            # Pad each lead's own time axis to a multiple of chunk_size, so
-            # chunks never straddle a lead boundary
+            # Shared SEP tokens align each lead boundary to the Mamba chunk size.
             pad_len = (self.chunk_size - (T % self.chunk_size)) % self.chunk_size
             if pad_len > 0:
                 sep_block = self.sep_token.expand(B, L, pad_len, C)
@@ -268,8 +253,6 @@ class PureMambaBackbone(nn.Module):
 
             x = rearrange(self.pos_drop(x), "b l t c -> b (l t) c")
         else:
-            # Flatten first, then pad only to the flattened length (L*T) -
-            # simpler but the zero padding can straddle a lead boundary
             x = rearrange(self.pos_drop(x), "b l t c -> b (l t) c")
             total_len = L * T
             pad_len = (
@@ -296,20 +279,6 @@ class PureMambaBackbone(nn.Module):
         return x, final_mh_feat
 
 
-# ------------------------------------------------------------
-# Attention Sequence Mixer (Mamba stand-in for the low-resolution branch)
-#
-# Replaces an earlier per-lead conv mixer that had no cross-lead mixing
-# beyond what LeadAttention does at a single timestep: that helped Rhythm
-# (a whole-heart property, redundant across leads) but hurt Superclass
-# diagnoses, which depend on comparing specific leads over time.
-#
-# Flattens leads+time into one sequence and mixes with full self-attention
-# - cheap at the low branch's ~180 tokens, unlike the high branch's ~3000.
-# Needs its own lead/time positional embeddings since attention (unlike
-# Mamba's recurrence or conv's sliding window) has no inherent sense of
-# position.
-# ------------------------------------------------------------
 class AttentionSequenceMixer(nn.Module):
     def __init__(self, d_model: int, num_leads: int, time_steps: int, num_heads: int = 4):
         super().__init__()
@@ -327,9 +296,6 @@ class AttentionSequenceMixer(nn.Module):
         self.value = nn.Linear(d_model, d_model)
         self.proj = nn.Linear(d_model, d_model)
 
-        # Exit-point norm (mirrors PureMambaBackbone's norm_f) bounds this
-        # branch's output magnitude for the downstream proxy-anchor loss;
-        # LeadAttention stays pure pre-norm since it isn't the branch exit.
         self.norm_f = nn.LayerNorm(d_model)
 
     def forward(self, x: Tensor):
@@ -357,9 +323,6 @@ class AttentionSequenceMixer(nn.Module):
         return self.norm_f(residual + out), None
 
 
-# ------------------------------------------------------------
-# Multi-Scale Gated Fusion Block (2-branch: High + Low)
-# ------------------------------------------------------------
 class MultiScaleGatedFusionBlock(nn.Module):
     def __init__(self, in_channels=128, out_channels=128):
         super().__init__()
@@ -386,6 +349,7 @@ class MultiScaleGatedFusionBlock(nn.Module):
         B, C, L, T_high = seq_high.shape
         _, _, _, T_low = seq_low.shape
 
+        # Preserve the original fusion layout used by the selected checkpoints.
         sh = seq_high.reshape(B * L, C, T_high)
         sl = seq_low.reshape(B * L, C, T_low)
 
@@ -404,14 +368,6 @@ class MultiScaleGatedFusionBlock(nn.Module):
         return x.reshape(B, -1, L, target_length)
 
 
-# ------------------------------------------------------------
-# Full Model (ASHNet)
-#
-# forward() L2-normalizes both feature and proxy before the dot product,
-# producing pure cosine-similarity logits. norm_features is returned
-# directly (already normalized) since loss.py's CosineProxyAnchorLoss
-# assumes both proxy and feature are already L2-normalized.
-# ------------------------------------------------------------
 class ASHNet(nn.Module):
     def __init__(self, opt):
         super().__init__()
@@ -431,21 +387,9 @@ class ASHNet(nn.Module):
         self.mimo_rank = getattr(opt, "mimo_rank", 4)
         self.mamba_dtype = torch.bfloat16
 
-        # Encoder cascade: conv_start halves the time axis (2x), and each
-        # stage after it halves again, so stage i reaches downsample
-        # 2**(i+2). Both branches tap this SAME shared cascade at their own
-        # configurable depth (high/low_branch_downsample) rather than fixed
-        # positions, so only as many stages get built as the deeper tap
-        # needs. Defaults (4x/64x): high branch stays local/short-RF (fine
-        # morphology), low branch gets a wide RF (global/rhythm context).
-        #
-        # conv_start is a plain strided ConvBlock, not a full
-        # ConvDownsampleBlock: it runs on the raw signal at the model's
-        # longest sequence length, so - like a lightweight stem conv (e.g.
-        # ResNet) - it stays a single conv.
         self.conv_start = ConvBlock(1, 32, kernel=3, stride=2)
 
-        high_ds = getattr(opt, "high_branch_downsample", 4)
+        high_ds = getattr(opt, "high_branch_downsample", 8)
         low_ds = getattr(opt, "low_branch_downsample", 64)
         self.high_stage_idx = int(math.log2(high_ds)) - 2
         self.low_stage_idx = int(math.log2(low_ds)) - 2
@@ -459,11 +403,11 @@ class ASHNet(nn.Module):
         self.stages = nn.ModuleList(stages)
 
         input_t_dim = getattr(opt, "fs", 100) * getattr(opt, "data_length", 10)
-        stage_t = [input_t_dim // 2]  # after conv_start
+        stage_t = [input_t_dim // 2]
         for _ in range(n_stages):
             stage_t.append(stage_t[-1] // 2)
-        t1 = stage_t[self.high_stage_idx + 1]  # high branch tap
-        t2 = stage_t[self.low_stage_idx + 1]  # low branch tap
+        t1 = stage_t[self.high_stage_idx + 1]
+        t2 = stage_t[self.low_stage_idx + 1]
 
         self.mamba_branch_high = PureMambaBackbone(
             d_model=128,
@@ -483,22 +427,13 @@ class ASHNet(nn.Module):
             chunk_size=self.chunk_size,
             if_pad_chunk=self.if_pad_chunk,
         )
-        # Low branch uses AttentionSequenceMixer (Global Lead Attention)
-        # instead of Mamba - at 64x downsampling each lead is only ~15
-        # tokens (~180 total across 12 leads), too short for Mamba's
-        # efficiency advantage to matter, but full attention still needs
-        # cross-lead mixing restored (see AttentionSequenceMixer docstring).
+
         self.low_branch_mixer = AttentionSequenceMixer(
             d_model=128, num_leads=self.real_lead, time_steps=t2
         )
 
+        # Initialize before removal to preserve the baseline random-number sequence.
         self.lead_attn_high = LeadAttention(in_channels=128, num_leads=self.real_lead)
-        # No lead_attn_low: AttentionSequenceMixer's full (lead, time)
-        # attention already subsumes same-timestep cross-lead mixing (any
-        # token can attend directly to any other, unlike Mamba's high
-        # branch, where cross-lead influence only flows indirectly through
-        # the recurrent state) - a separate lead-only attention pass ahead
-        # of it would be redundant.
 
         self.attn_pool_high = AttentionPooling1d(in_channels=128)
         self.attn_pool_low = AttentionPooling1d(in_channels=128)
@@ -509,8 +444,21 @@ class ASHNet(nn.Module):
         )
 
         self.feat_dim = 128
+        self.objective = getattr(opt, "loss", "cosine_proxy_anchor")
+        if self.objective in ("bce", "asl"):
+            self.classifiers = nn.ModuleList([
+                nn.Linear(self.feat_dim, self.n_class) for _ in range(3)
+            ])
+        else:
+            self.proxies = nn.Parameter(torch.randn(3, self.n_class, self.feat_dim) * 0.02)
+        if self.objective == "cosine_bce":
+            scale = getattr(opt, "cosine_scale", 16.0)
+            if scale <= 0:
+                raise ValueError("cosine_scale must be positive")
+            self.log_cosine_scale = nn.Parameter(torch.tensor(math.log(scale)))
 
-        self.proxies = nn.Parameter(torch.randn(3, self.n_class, self.feat_dim) * 0.02)
+        if not getattr(opt, "if_ila", False):
+            self.lead_attn_high = None
 
     def _get_sequence_features(self, x, backbone, lead_attn):
         x = rearrange(x, "(b l) c t -> b l c t", l=self.real_lead)
@@ -553,12 +501,16 @@ class ASHNet(nn.Module):
         seq_fused = self.multi_scale_fusion(seq_high, seq_low)
         feat_fused = self._pool_features(seq_fused, self.attn_pool_fused)
 
+        if self.objective in ("bce", "asl"):
+            features = (feat_high, feat_low, feat_fused)
+            logits = tuple(head(feat) for head, feat in zip(self.classifiers, features))
+            return sum(logits) / 3.0, logits, features, ()
+
         target_dtype, target_device = feat_high.dtype, feat_high.device
         feat_high_f32 = feat_high.to(torch.float32)
         feat_low_f32 = feat_low.to(torch.float32)
         feat_fused_f32 = feat_fused.to(torch.float32)
 
-        # Cosine similarity: both feature and proxy are L2-normalized
         feat_high_norm = F.normalize(feat_high_f32, p=2, dim=-1, eps=1e-8)
         feat_low_norm = F.normalize(feat_low_f32, p=2, dim=-1, eps=1e-8)
         feat_fused_norm = F.normalize(feat_fused_f32, p=2, dim=-1, eps=1e-8)
@@ -585,11 +537,12 @@ class ASHNet(nn.Module):
         sim_high = F.linear(feat_high_norm, P_high_norm)
         sim_low = F.linear(feat_low_norm, P_low_norm)
         sim_fused = F.linear(feat_fused_norm, P_fused_norm)
+        if self.objective == "cosine_bce":
+            scale = self.log_cosine_scale.exp().clamp(max=100.0)
+            sim_high, sim_low, sim_fused = [s * scale for s in (sim_high, sim_low, sim_fused)]
 
         mean_logits = (sim_high + sim_low + sim_fused) / 3.0
 
-        # CosineProxyAnchorLoss (loss.py) assumes this feature slot is
-        # already L2-normalized, so norm_features is returned directly.
         norm_features = (feat_high_norm, feat_low_norm, feat_fused_norm)
         norm_proxies = (P_high_norm, P_low_norm, P_fused_norm)
         all_logits = (sim_high, sim_low, sim_fused)

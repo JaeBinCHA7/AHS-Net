@@ -19,13 +19,8 @@ def cal_total_params(our_model):
     return total_parameters
 
 
-# Mamba's Triton kernels require CUDA, so the model is moved there
-# temporarily (and restored after) if it isn't already.
-# FlopCounterMode can't see inside Mamba's custom kernel, so the count is
-# a lower bound for Mamba-backed branches, not an exact total.
-# Never raises - FLOPs are a diagnostic extra; failures are logged and
-# this returns None instead.
 def cal_flops(model, opt, device=None):
+    """Return a FLOPs lower bound; fused Mamba scan kernels are not counted."""
     from torch.utils.flop_counter import FlopCounterMode
 
     net = model.model if hasattr(model, "model") else model

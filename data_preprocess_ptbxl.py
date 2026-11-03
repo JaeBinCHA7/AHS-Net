@@ -1,4 +1,5 @@
 import os
+import argparse
 import concurrent.futures
 from pathlib import Path
 from typing import Dict, List, Tuple, Union, Iterable
@@ -16,11 +17,7 @@ try:
 except ImportError:
     import pickle
 
-# -----------------------------------------------------------------------------
-# 1. Constants & Defaults
-# -----------------------------------------------------------------------------
 
-# 12-lead ECG channel index mapping
 CHANNEL_STOI_DEFAULT: Dict[str, int] = {
     "i": 0, "ii": 1, "iii": 2,
     "avr": 3, "avl": 4, "avf": 5,
@@ -29,15 +26,10 @@ CHANNEL_STOI_DEFAULT: Dict[str, int] = {
 }
 
 
-# -----------------------------------------------------------------------------
-# 2. Memmap Utilities (memory optimization)
-# -----------------------------------------------------------------------------
-
 def npys_to_memmap(npys: Iterable[Path],
                    target_filename: Path,
                    max_len: int = 0,
                    delete_npys: bool = True) -> None:
-    """Merge multiple .npy files into a single memmap file, streaming from disk to avoid OOM."""
     memmap = None
     start: List[int] = []
     length: List[int] = []
@@ -108,7 +100,6 @@ def reformat_as_memmap(df: pd.DataFrame,
                        col_data: str = "data",
                        col_rpeaks: str = "rpeaks",
                        col_label: str = "label") -> pd.DataFrame:
-    """Convert per-row npy file paths in df to memmap storage and return an index-mapped DataFrame."""
     npys_data: List[Path] = []
     npys_rpeaks: List[Path] = []
     npys_label: List[Path] = []
@@ -133,18 +124,14 @@ def reformat_as_memmap(df: pd.DataFrame,
     df_mapped = df.copy()
     df_mapped["data_original"] = df_mapped[col_data]
     df_mapped[col_data] = np.arange(len(df_mapped))
-    
+
     if npys_rpeaks:
         df_mapped["rpeaks_original"] = df_mapped[col_rpeaks]
         df_mapped[col_rpeaks] = np.arange(len(df_mapped))
-        
+
     df_mapped.to_pickle(target_filename.parent / f"df_{target_filename.stem}.pkl")
     return df_mapped
 
-
-# -----------------------------------------------------------------------------
-# 3. Dataset I/O & Statistics Helpers
-# -----------------------------------------------------------------------------
 
 def save_dataset(df: pd.DataFrame,
                  lbl_itos: Union[Dict, np.ndarray],
@@ -153,18 +140,17 @@ def save_dataset(df: pd.DataFrame,
                  target_root: Union[str, Path],
                  filename_postfix: str = "",
                  protocol: int = 4) -> None:
-    """Save the processed DataFrame, label mapping, and mean/std stats to disk."""
     target_root = Path(target_root)
     target_root.mkdir(parents=True, exist_ok=True)
-    
+
     df.to_pickle(target_root / f"df{filename_postfix}.pkl", protocol=protocol)
-    
+
     if isinstance(lbl_itos, dict):
         with open(target_root / f"lbl_itos{filename_postfix}.pkl", "wb") as f:
             pickle.dump(lbl_itos, f, protocol=protocol)
     else:
         np.save(target_root / f"lbl_itos{filename_postfix}.npy", lbl_itos)
-        
+
     np.save(target_root / f"mean{filename_postfix}.npy", mean)
     np.save(target_root / f"std{filename_postfix}.npy", std)
 
@@ -172,30 +158,28 @@ def save_dataset(df: pd.DataFrame,
 def load_dataset(target_root: Union[str, Path],
                  filename_postfix: str = "",
                  df_mapped: bool = True) -> Tuple[pd.DataFrame, Union[Dict, np.ndarray], np.ndarray, np.ndarray]:
-    """Load a saved dataset's DataFrame, label mapping, and mean/std stats."""
     target_root = Path(target_root)
     df_path = target_root / (f"df_memmap{filename_postfix}.pkl" if df_mapped else f"df{filename_postfix}.pkl")
-    
+
     with open(df_path, "rb") as f:
         df = pickle.load(f)
-        
+
     lbl_pkl = target_root / f"lbl_itos{filename_postfix}.pkl"
     if lbl_pkl.exists():
         with open(lbl_pkl, "rb") as f:
             lbl_itos = pickle.load(f)
     else:
         lbl_itos = np.load(target_root / f"lbl_itos{filename_postfix}.npy", allow_pickle=True)
-        
+
     mean = np.load(target_root / f"mean{filename_postfix}.npy")
     std = np.load(target_root / f"std{filename_postfix}.npy")
-    
+
     return df, lbl_itos, mean, std
 
 
 def dataset_get_stats(df: pd.DataFrame,
                       col: str = "data",
                       simple: bool = True) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute dataset mean/std; simple=False uses pooled variance for an exact combined statistic."""
     if simple:
         return df[f"{col}_mean"].mean(), df[f"{col}_std"].mean()
 
@@ -215,14 +199,10 @@ def dataset_get_stats(df: pd.DataFrame,
     result = (means[0], vars_[0], lengths[0])
     for i in range(1, len(means)):
         result = _combine_two(result, (means[i], vars_[i], lengths[i]))
-        
+
     pooled_mean, pooled_var, _ = result
     return pooled_mean, np.sqrt(pooled_var)
 
-
-# -----------------------------------------------------------------------------
-# 4. Signal Processing & Parallel Worker
-# -----------------------------------------------------------------------------
 
 def resample_data(sigbufs: np.ndarray,
                   channel_labels: List[str],
@@ -232,7 +212,6 @@ def resample_data(sigbufs: np.ndarray,
                   channel_stoi: Union[None, Dict[str, int]] = None,
                   skimage_transform: bool = True,
                   interpolation_order: int = 3) -> np.ndarray:
-    """Resample a raw ECG signal to target_fs."""
     channel_labels = [c.lower() for c in channel_labels]
     factor = float(target_fs) / float(fs)
     timesteps_new = int(len(sigbufs) * factor)
@@ -259,13 +238,12 @@ def resample_data(sigbufs: np.ndarray,
 
 
 def process_single_record(args: Tuple) -> Dict:
-    """Process one record for multiprocessing: load via wfdb, resample, extract R-peaks with neurokit2, and save as .npy."""
     ecg_id, row, data_path, target_fs, channels, channel_stoi, skimage_transform, target_root_ptb_xl = args
-    
+
     filename_path = Path(data_path / row["filename_lr"]) if target_fs <= 100 else Path(data_path / row["filename_hr"])
     out_name = Path(filename_path.stem + ".npy")
     out_rpeaks_name = Path(filename_path.stem + "_rpeaks.npy")
-    
+
     target_file = target_root_ptb_xl / out_name
     rpeaks_file = target_root_ptb_xl / out_rpeaks_name
 
@@ -280,7 +258,7 @@ def process_single_record(args: Tuple) -> Dict:
             channels=channels,
             skimage_transform=skimage_transform
         )
-        
+
         rpeaks_mask = np.zeros_like(data, dtype=np.bool_)
 
         for c in range(channels):
@@ -289,7 +267,7 @@ def process_single_record(args: Tuple) -> Dict:
                 peaks = info["ECG_R_Peaks"]
                 rpeaks_mask[peaks, c] = True
             except Exception:
-                pass  # Skip channels where R-peak extraction fails due to noise
+                pass
 
         np.save(target_file, data)
         np.save(rpeaks_file, rpeaks_mask)
@@ -306,14 +284,9 @@ def process_single_record(args: Tuple) -> Dict:
     }
 
 
-# -----------------------------------------------------------------------------
-# 5. Dataset Parsing & Pipeline Controller
-# -----------------------------------------------------------------------------
-
 def filter_ptb_xl(df: pd.DataFrame,
                   min_cnt: int = 0,
                   categories: List[str] = None) -> Tuple[pd.DataFrame, Dict[str, np.ndarray]]:
-    """Filter and numerically encode PTB-XL labels."""
     if categories is None:
         categories = [
             "label_all", "label_diag", "label_form", "label_rhythm",
@@ -332,7 +305,7 @@ def filter_ptb_xl(df: pd.DataFrame,
         filt_col = f"{selection}_filtered"
         df_ptb_xl[filt_col] = df_ptb_xl[selection].apply(lambda x: [y for y in x if y in label_selected])
         lbl_itos_ptb_xl[selection] = np.array(list(set([x for sublist in df_ptb_xl[filt_col] for x in sublist])))
-        
+
         lbl_stoi = {s: i for i, s in enumerate(lbl_itos_ptb_xl[selection])}
         df_ptb_xl[f"{selection}_filtered_numeric"] = df_ptb_xl[filt_col].apply(lambda x: [lbl_stoi[y] for y in x])
 
@@ -349,7 +322,6 @@ def prepare_data_ptb_xl(data_path: Path,
                         recreate_data: bool = True,
                         train_ratio: float = 1.0
                         ) -> Tuple[pd.DataFrame, Dict[str, np.ndarray], np.ndarray, np.ndarray]:
-    """Run the full PTB-XL preprocessing pipeline: parse metadata, preprocess in parallel, compute stats, and save."""
     target_root_ptb_xl = Path(".") if target_folder is None else Path(target_folder)
     target_root_ptb_xl.mkdir(parents=True, exist_ok=True)
 
@@ -371,7 +343,6 @@ def prepare_data_ptb_xl(data_path: Path,
             if isinstance(row["diagnostic_subclass"], str):
                 diag_subclass_mapping[sid] = row["diagnostic_subclass"]
 
-        # Labeling mapping
         df_ptb_xl["label_all"] = df_ptb_xl.scp_codes.apply(lambda x: [y for y in x.keys()])
         df_ptb_xl["label_diag"] = df_ptb_xl.scp_codes.apply(lambda x: [y for y in x.keys() if y in ptb_xl_label_diag.index])
         df_ptb_xl["label_form"] = df_ptb_xl.scp_codes.apply(lambda x: [y for y in x.keys() if y in ptb_xl_label_form.index])
@@ -383,17 +354,14 @@ def prepare_data_ptb_xl(data_path: Path,
 
         df_ptb_xl, lbl_itos_ptb_xl = filter_ptb_xl(df_ptb_xl, min_cnt=min_cnt)
 
-        # Subsample the train split to train_ratio, preserving class balance
         if train_ratio < 1.0:
             from sklearn.model_selection import train_test_split
             train_mask = df_ptb_xl.strat_fold <= 8
             train_df = df_ptb_xl[train_mask].copy()
             other_df = df_ptb_xl[~train_mask].copy()
 
-            # Multi-label data, so stratify on the first subclass label as a proxy
             train_df['strat_label'] = train_df['label_diag_subclass'].apply(lambda x: x[0] if len(x) > 0 else 'NONE')
 
-            # train_test_split's stratify needs >= 2 samples per class; merge rare classes into 'NONE'
             strat_counts = train_df['strat_label'].value_counts()
             rare_classes = strat_counts[strat_counts < 2].index
             train_df.loc[train_df['strat_label'].isin(rare_classes), 'strat_label'] = 'NONE'
@@ -411,7 +379,7 @@ def prepare_data_ptb_xl(data_path: Path,
 
         with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(process_single_record, task): task for task in tasks}
-            
+
             for future in tqdm(concurrent.futures.as_completed(futures), total=len(tasks), desc="Processing ECGs & R-peaks"):
                 results.append(future.result())
 
@@ -431,22 +399,26 @@ def prepare_data_ptb_xl(data_path: Path,
     return df_ptb_xl, lbl_itos_ptb_xl, mean_ptb_xl, std_ptb_xl
 
 
-# -----------------------------------------------------------------------------
-# 6. Entrypoint
-# -----------------------------------------------------------------------------
-
-if __name__ == '__main__':
-    target_fs = 100
-    train_ratio = 0.75  # keep 75% of the train split
-
-    data_root = Path('../Dataset/ptb-xl-a-large-publicly-available-electrocardiography-dataset-1.0.3/')
-    target_root = Path("./dataset")
+def main():
+    project_root = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description="Prepare PTB-XL ECG signals and labels")
+    parser.add_argument("--data-root", type=Path, default=project_root.parent / "Dataset/ptb-xl-a-large-publicly-available-electrocardiography-dataset-1.0.3")
+    parser.add_argument("--output-root", type=Path, default=project_root / "dataset")
+    parser.add_argument("--target-fs", type=int, default=100)
+    parser.add_argument("--train-ratio", type=float, default=1.0)
+    args = parser.parse_args()
+    if not 0 < args.train_ratio <= 1:
+        parser.error("--train-ratio must be in (0, 1]")
+    if args.target_fs <= 0:
+        parser.error("--target-fs must be positive")
+    target_fs, train_ratio = args.target_fs, args.train_ratio
+    data_root = args.data_root.resolve()
+    target_root = args.output_root.resolve()
 
     folder_name = f"PTBXL_fs{target_fs}_{train_ratio}" if train_ratio < 1.0 else f"PTBXL_fs{target_fs}"
     target_folder = target_root / folder_name
     target_folder.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: parse metadata and resample signals (parallel)
     df, lbl_itos, mean, std = prepare_data_ptb_xl(
         data_path=data_root,
         target_fs=target_fs,
@@ -456,7 +428,6 @@ if __name__ == '__main__':
         train_ratio=train_ratio
     )
 
-    # Stage 2: merge signal and R-peaks arrays into a single memmap file for efficient I/O
     reformat_as_memmap(
         df,
         target_folder / "memmap.npy",
@@ -464,3 +435,6 @@ if __name__ == '__main__':
         delete_npys=True,
         col_rpeaks="rpeaks"
     )
+
+if __name__ == "__main__":
+    main()
