@@ -22,7 +22,7 @@ from torchmetrics.classification import MultilabelAUROC, MultilabelAveragePrecis
 import options
 import utils
 from dataloader import ECGDataModule
-from models.ASHNet import ASHNet
+from models.AHSNet import ASHNet
 from loss import CosineProxyAnchorLoss, BranchClassificationLoss
 from test import LitECGTestWrapper
 
